@@ -1,0 +1,37 @@
+# Environment variables
+.env
+
+# Telegram session files
+session.session
+session.session-journal
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+# Results
+premium_users_*.csv
+premium_users_*.xlsx
+failed_messages_*.txt
+
+# Virtual environment
+tgpars/
+
+# Temporary Excel files
+~$*.xlsx
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
