@@ -22,9 +22,15 @@ dist/
 premium_users_*.csv
 premium_users_*.xlsx
 failed_messages_*.txt
+users_*.xlsx
+users_progress.csv
+parser_state.json
+inviter_state.json
+failed_invites_*.txt
 
 # Virtual environment
 tgpars/
+pars/
 
 # Temporary Excel files
 ~$*.xlsx

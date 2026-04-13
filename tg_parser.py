@@ -5,6 +5,7 @@ Telegram Parser для сбора пользователей с Telegram Premium
 
 import asyncio
 import csv
+import json
 import os
 from datetime import datetime
 from dotenv import load_dotenv
@@ -23,10 +24,55 @@ PHONE = os.getenv('PHONE', '')
 # Инициализация клиента
 client = TelegramClient('session', API_ID, API_HASH)
 
+STATE_FILE = 'parser_state.json'
+PROGRESS_CSV = 'users_progress.csv'
+SHEET_NAME = 'Users'
 
-async def get_premium_users_from_dialog(dialog):
-    """Получает список пользователей с Premium из диалога"""
-    premium_users = []
+
+def _load_state():
+    if not os.path.exists(STATE_FILE):
+        return None
+    try:
+        with open(STATE_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _save_state(state: dict):
+    with open(STATE_FILE, 'w', encoding='utf-8') as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def _append_rows_to_csv(rows: list[dict]):
+    if not rows:
+        return
+
+    fieldnames = [
+        'user_id',
+        'access_hash',
+        'username',
+        'first_name',
+        'last_name',
+        'phone',
+        'group_name',
+        'group_id',
+        'is_bot',
+        'is_verified',
+        'is_premium',
+    ]
+    file_exists = os.path.exists(PROGRESS_CSV)
+    with open(PROGRESS_CSV, 'a', newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, '') for k in fieldnames})
+
+
+async def get_users_from_dialog(dialog):
+    """Получает список всех пользователей из диалога"""
+    users = []
     
     try:
         entity = dialog.entity
@@ -41,27 +87,29 @@ async def get_premium_users_from_dialog(dialog):
                 if isinstance(user, User):
                     participants.append(user)
             
-            # Фильтруем пользователей с Premium
             for user in participants:
-                if hasattr(user, 'premium') and user.premium:
-                    premium_users.append({
-                        'user_id': user.id,
-                        'username': f'@{user.username}' or 'Нет username',
-                        'first_name': user.first_name or '',
-                        'last_name': user.last_name or '',
-                        'phone': user.phone or 'Скрыт',
-                        'group_name': dialog.name,
-                        'group_id': dialog.id,
-                        'is_bot': user.bot,
-                        'is_verified': user.verified if hasattr(user, 'verified') else False,
-                    })
+                is_premium = bool(getattr(user, 'premium', False))
+                users.append({
+                    'user_id': user.id,
+                    'access_hash': getattr(user, 'access_hash', None),
+                    'username': f"@{user.username}" if user.username else 'Нет username',
+                    'first_name': user.first_name or '',
+                    'last_name': user.last_name or '',
+                    'phone': user.phone or 'Скрыт',
+                    'group_name': dialog.name,
+                    'group_id': dialog.id,
+                    'is_bot': user.bot,
+                    'is_verified': user.verified if hasattr(user, 'verified') else False,
+                    'is_premium': is_premium,
+                })
             
-            print(f"  Найдено пользователей с Premium: {len(premium_users)}")
+            premium_count = sum(1 for u in users if u.get('group_id') == dialog.id and u.get('is_premium'))
+            print(f"  Найдено пользователей: {len(participants)} (Premium: {premium_count})")
             
     except Exception as e:
         print(f"Ошибка при обработке {dialog.name}: {str(e)}")
     
-    return premium_users
+    return users
 
 
 async def main():
@@ -71,28 +119,48 @@ async def main():
     print("Начинаю парсинг...")
     print("=" * 50)
     
-    all_premium_users = []
+    state = _load_state() or {}
+    if not state.get('started_at'):
+        state['started_at'] = datetime.now().strftime('%Y%m%d_%H%M%S')
+    if not isinstance(state.get('processed_dialog_ids'), list):
+        state['processed_dialog_ids'] = []
+    processed_dialog_ids = set(state['processed_dialog_ids'])
+
+    # Сохраняем/обновляем состояние сразу, чтобы при падении оно было
+    _save_state(state)
     
     # Получаем все диалоги (группы и чаты)
     async for dialog in client.iter_dialogs():
         # Пропускаем личные чаты, обрабатываем только группы и каналы
         if dialog.is_group or dialog.is_channel:
-            premium_users = await get_premium_users_from_dialog(dialog)
-            all_premium_users.extend(premium_users)
+            if dialog.id in processed_dialog_ids:
+                continue
+
+            users = await get_users_from_dialog(dialog)
+            _append_rows_to_csv(users)
+
+            processed_dialog_ids.add(dialog.id)
+            state['processed_dialog_ids'] = list(processed_dialog_ids)
+            state['last_dialog_id'] = dialog.id
+            state['last_dialog_name'] = dialog.name
+            _save_state(state)
             
             # Небольшая задержка, чтобы не перегружать API
             await asyncio.sleep(1)
     
     print("=" * 50)
-    print(f"Всего найдено пользователей с Premium: {len(all_premium_users)}")
-    
-    if all_premium_users:
-        # Создаем DataFrame и сохраняем в CSV
-        df = pd.DataFrame(all_premium_users)
+
+    if os.path.exists(PROGRESS_CSV):
+        print(f"Прогресс сохранён в: {PROGRESS_CSV}")
+
+        df = pd.read_csv(PROGRESS_CSV)
+        print(f"Всего строк в прогрессе (с дублями): {len(df)}")
         
         # Явно указываем порядок столбцов для гарантии правильной структуры
         column_order = ['user_id', 'username', 'first_name', 'last_name', 'phone', 
-                       'group_name', 'group_id', 'is_bot', 'is_verified']
+                       'group_name', 'group_id', 'is_bot', 'is_verified', 'is_premium']
+        if 'access_hash' in df.columns:
+            column_order.insert(1, 'access_hash')
         df = df[column_order]
         
         # Удаляем дубликаты по user_id
@@ -109,15 +177,14 @@ async def main():
                 df[col] = df[col].str.replace('\t', ' ', regex=False)
         
         # Сохраняем в Excel формат для гарантированной читаемости
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        filename = f'premium_users_{timestamp}.xlsx'
+        filename = f"users_{state['started_at']}.xlsx"
         
         # Сохраняем в Excel с автошириной столбцов
         with pd.ExcelWriter(filename, engine='openpyxl') as writer:
-            df.to_excel(writer, index=False, sheet_name='Premium Users')
+            df.to_excel(writer, index=False, sheet_name=SHEET_NAME)
             
             # Настраиваем ширину столбцов
-            worksheet = writer.sheets['Premium Users']
+            worksheet = writer.sheets[SHEET_NAME]
             from openpyxl.utils import get_column_letter
             
             for idx, col in enumerate(df.columns, 1):
@@ -129,12 +196,20 @@ async def main():
                 worksheet.column_dimensions[column_letter].width = min(max_length + 2, 50)
         
         print(f"\nРезультаты сохранены в файл: {filename}")
-        print(f"Уникальных пользователей с Premium: {len(df)}")
+        print(f"Уникальных пользователей: {len(df)}")
+        try:
+            print(f"Из них Premium: {int(df['is_premium'].sum())}")
+        except Exception:
+            pass
         
         # Выводим статистику
         print("\nСтатистика:")
         print(f"  Всего групп обработано: {df['group_name'].nunique()}")
-        print(f"  Пользователей с Premium: {len(df)}")
+        print(f"  Пользователей всего: {len(df)}")
+        try:
+            print(f"  Пользователей Premium: {int(df['is_premium'].sum())}")
+        except Exception:
+            pass
         print(f"  Из них ботов: {df['is_bot'].sum()}")
         print(f"  Из них верифицированных: {df['is_verified'].sum()}")
         
@@ -144,7 +219,10 @@ async def main():
         for group, count in top_groups.items():
             print(f"  {group}: {count}")
     else:
-        print("Пользователей с Premium не найдено.")
+        print("Пользователей не найдено.")
+
+    state['completed_at'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    _save_state(state)
     
     await client.disconnect()
 
